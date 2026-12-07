@@ -1,0 +1,13 @@
+[Unit]
+Description=OV13850 RKISP NV12 Web Preview Service
+After=network-online.target rkaiq_3A.service
+Wants=rkaiq_3A.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/ov13850-preview-start
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

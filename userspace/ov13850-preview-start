@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+# Share the photo helper's lock, and use a fresh AIQ context for this stream.
+exec 9>/run/lock/ov13850-capture.lock
+flock -n 9 || { echo 'The camera is already in use by a photo or preview' >&2; exit 1; }
+systemctl restart rkaiq_3A.service
+pid=$(systemctl show rkaiq_3A.service --property=MainPID --value)
+ready=0
+for ((attempt=0; attempt<50; ++attempt)); do
+    if journalctl -b -u rkaiq_3A.service "_PID=$pid" -n 150 --no-pager -o cat |
+        grep -F 'rkisp_init engine succeed' >/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if ((ready != 1)) || ! systemctl is-active --quiet rkaiq_3A.service; then
+    echo 'AIQ did not become ready' >&2
+    exit 1
+fi
+read -r cif_media isp_media < <(/usr/local/libexec/rkaiq-topology-check)
+capture_node=$(media-ctl -d "$isp_media" --entity rkisp_mainpath)
+exec python3 -u /usr/local/libexec/isp_mjpeg_server.py --device "$capture_node" --port 8080

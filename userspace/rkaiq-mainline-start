@@ -1,0 +1,24 @@
+#!/bin/bash
+# Single OV13850 / RK3588S bring-up configuration. Run before camera clients.
+set -euo pipefail
+topology=''
+for ((attempt=0; attempt<30; ++attempt)); do
+    if topology=$(/usr/local/libexec/rkaiq-topology-check 2>/dev/null); then
+        break
+    fi
+    sleep 1
+done
+if [[ -z "$topology" ]]; then
+    echo 'rkaiq-mainline: expected enabled OV13850/CIF/ISP topology unavailable' >&2
+    exit 1
+fi
+read -r cif_media isp_media <<< "$topology"
+fmt='SBGGR10_1X10/2112x1568 field:none'
+media-ctl -d "$cif_media" --set-v4l2 "\"ov13850 3-0010\":0 [fmt:$fmt]"
+media-ctl -d "$cif_media" --set-v4l2 "\"dw-mipi-csi2rx fdd10000.csi\":0 [fmt:$fmt]"
+media-ctl -d "$cif_media" --set-v4l2 "\"rkcif-mipi0\":0 [fmt:$fmt]"
+media-ctl -d "$cif_media" --set-v4l2 '"rkcif-mipi0":1 [crop:(0,0)/2112x1568]'
+media-ctl -d "$isp_media" --set-v4l2 "\"rkisp-isp-subdev\":0 [fmt:$fmt crop:(0,0)/2112x1568]"
+media-ctl -d "$isp_media" --set-v4l2 '"rkisp-isp-subdev":2 [fmt:YUYV8_2X8/2112x1568 field:none crop:(0,0)/2112x1568]'
+export LD_PRELOAD=/usr/local/lib/aiq-mainline-compat.so
+exec /usr/bin/rkaiq_3A_server

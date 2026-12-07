@@ -1,0 +1,57 @@
+#!/bin/bash
+# Capture with a fresh AIQ context: the vendor daemon's context reuse after
+# STREAMOFF can stall this experimental mainline pipeline. Do not run beside
+# another camera application. The file is board-generated NV12, no RAW edits.
+set -euo pipefail
+if ((EUID != 0)); then
+    echo 'Usage: sudo ov13850-capture [new-output-directory]' >&2
+    exit 1
+fi
+exec 9>/run/lock/ov13850-capture.lock
+flock -n 9 || { echo 'Another photo capture is running' >&2; exit 1; }
+if (($#)); then
+    out_dir=$1
+    mkdir -- "$out_dir"
+else
+    out_dir=$(mktemp -d /home/orangepi/isp-photo.XXXXXX)
+fi
+systemctl restart rkaiq_3A.service
+pid=$(systemctl show rkaiq_3A.service --property=MainPID --value)
+ready=0
+for ((attempt=0; attempt<50; ++attempt)); do
+    if journalctl -b -u rkaiq_3A.service "_PID=$pid" -n 150 --no-pager -o cat |
+        grep -F 'rkisp_init engine succeed' >/dev/null; then
+        ready=1
+        break
+    fi
+    sleep 0.1
+done
+if ((ready != 1)) || ! systemctl is-active --quiet rkaiq_3A.service; then
+    echo "AIQ did not become ready; results: $out_dir" >&2
+    exit 1
+fi
+read -r cif_media isp_media < <(/usr/local/libexec/rkaiq-topology-check)
+capture_node=$(media-ctl -d "$isp_media" --entity rkisp_mainpath)
+sensor_node=$(media-ctl -d "$cif_media" --entity 'ov13850 3-0010')
+v4l2-ctl -d "$capture_node" --set-fmt-video=width=2112,height=1568,pixelformat=NV12 \
+    --get-fmt-video >"$out_dir/format.log"
+timeout -k 2s 15s v4l2-ctl -d "$capture_node" --stream-mmap=4 --stream-poll \
+    --stream-skip=89 --stream-count=1 --stream-to="$out_dir/frame.nv12" \
+    --verbose >"$out_dir/capture.log" 2>&1
+# v4l2-ctl can exit 0 on a select timeout: validate the actual image as well.
+if [[ $(stat -c %s "$out_dir/frame.nv12") != 4967424 ]] ||
+    grep -Eiq 'select timeout|error|failed' "$out_dir/capture.log"; then
+    echo "Capture incomplete; inspect $out_dir/capture.log" >&2
+    exit 1
+fi
+v4l2-ctl -d "$sensor_node" --get-ctrl=exposure,analogue_gain,vertical_blanking \
+    >"$out_dir/controls.log"
+ffmpeg -nostdin -hide_banner -loglevel error -f rawvideo -pixel_format nv12 \
+    -video_size 2112x1568 -color_range pc -colorspace smpte170m \
+    -i "$out_dir/frame.nv12" -frames:v 1 -update 1 "$out_dir/frame.png"
+journalctl -b -u rkaiq_3A.service "_PID=$pid" -n 200 --no-pager -o cat \
+    >"$out_dir/aiq.log"
+if [[ -n ${SUDO_UID:-} && -n ${SUDO_GID:-} ]]; then
+    chown -R "$SUDO_UID:$SUDO_GID" "$out_dir"
+fi
+printf 'Photo: %s/frame.png\nNV12: %s/frame.nv12\n' "$out_dir" "$out_dir"
